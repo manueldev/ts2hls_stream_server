@@ -78,6 +78,64 @@ class StreamContext:
             except Exception as exc:
                 print(f"[STREAM] Error limpiando archivos: {exc}")
 
+    def _probe_streams(self):
+        if hasattr(self, "probed_streams") and self.probed_streams is not None:
+            return self.probed_streams
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_name,codec_type",
+            "-of",
+            "json",
+            self.source,
+        ]
+        print(f"[STREAM] Ejecutando ffprobe único para source={self.source}")
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.stream_dir,
+        )
+        if result.returncode != 0:
+            print(f"[STREAM] ffprobe falló: {result.stderr.strip()}")
+            self.probed_streams = []
+            return []
+        try:
+            data = json.loads(result.stdout)
+            self.probed_streams = data.get("streams", [])
+        except Exception as exc:
+            print(f"[STREAM] Error parseando ffprobe: {exc}")
+            self.probed_streams = []
+        return self.probed_streams
+
+    def _select_audio_stream_index(self):
+        streams = self._probe_streams()
+        audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        if not audio_streams:
+            print("[STREAM] No se encontraron tracks de audio; usando el primer track por defecto")
+            return 0
+        first = audio_streams[0]
+        codec = first.get("codec_name", "").lower()
+        if codec == "ac4":
+            if len(audio_streams) > 1:
+                selected = audio_streams[1].get("index", 0)
+                print(f"[STREAM] Primer track de audio es AC4, usando track {selected} en su lugar")
+                return selected
+            print("[STREAM] Primer track de audio es AC4 pero no hay otro audio; usando el primer track")
+        return first.get("index", 0)
+
+    def _is_video_hevc(self):
+        streams = self._probe_streams()
+        video_streams = [s for s in streams if s.get("codec_type") == "video"]
+        if not video_streams:
+            return False
+        codec = video_streams[0].get("codec_name", "").lower()
+        print(f"[STREAM] Codec de video detectado: {codec}")
+        return codec == "hevc"
+
     def ensure_ready(self):
         if self.ready_event.is_set():
             return
@@ -87,27 +145,31 @@ class StreamContext:
             if not os.path.isdir(self.stream_dir):
                 os.makedirs(self.stream_dir, exist_ok=True)
             media_playlist_name = "stream_0.m3u8"
+            audio_index = self._select_audio_stream_index()
+            is_hevc = self._is_video_hevc()
             command = [
                 "ffmpeg",
                 "-loglevel",
                 "warning",
                 "-hide_banner",
                 "-probesize",
-                "4M",
+                "5M",
                 "-analyzeduration",
-                "3M",
+                "7M",
                 "-i",
                 self.source,
                 "-map",
                 "0:v:0",
                 "-map",
-                "0:a:0",
+                f"0:a:{audio_index}",
                 "-c:v",
                 "copy",
                 "-c:a",
                 "copy",
-                "-tag:v",
-                "hvc1",
+            ]
+            if is_hevc:
+                command.extend(["-tag:v", "hvc1"])
+            command.extend([
                 "-f",
                 "hls",
                 "-hls_time",
@@ -123,7 +185,7 @@ class StreamContext:
                 "-hls_segment_filename",
                 "stream_%v_%d.ts",
                 media_playlist_name,
-            ]
+            ])
             print(f"[STREAM] Iniciando ffmpeg para source={self.source}")
             print(f"[STREAM] Comando: {' '.join(command)}")
             self.process = subprocess.Popen(
